@@ -45,7 +45,7 @@ sources:
 jobs:
   - name: bf-daily
     title: BF daily lists
-    enabled: true
+    enabled: false   # season over 12/2 (Jim): BF/CM ended 11/30; planDaily returns an empty plan after 2026-11-30
     owner_repo: ~/Projects/audrey-ops-platform
     kind: daily
     window: {start: "06:30", end: "12:00"}
