@@ -32,6 +32,18 @@
 #               Monday..Sunday, a monthly gap the 1st..the last day
 #   fix_hook    the date-range re-pull hook a fix build must add when no existing path covers a gap (the plan's
 #               "date-range run-now hooks"), stated as the exact trigger the supervisor will call after the merge
+#   upstream_ready  optional: has the SOURCE published the period at all? For a short/missing period past ready_by
+#               the supervisor runs one read-only GET and a jq predicate:
+#                 source     Supabase project of the signal (sources below)
+#                 query      PostgREST path; placeholders as filters plus {period} (the period's anchor date)
+#                 predicate  jq over the returned rows: true = published (normal gap flow: OPEN -> REPULLING ...)
+#                 grace_days days past (anchor + lag_days) at ready_by before an unpublished source is a real issue
+#                 label      what Jim reads ("waiting on <label> since <date>", the escalation line)
+#                 provider   optional: who to ask when the grace deadline passes (default "the source")
+#               Predicate false before the deadline = AWAITING_SOURCE: silent, no re-pull, no try, no operator,
+#               re-checked every tick. Still false at the deadline = ESCALATED once (high, no operator). A failed
+#               query/predicate counts in error_ticks and never suppresses a new gap; a query that returns NO row
+#               (the signal itself is missing) = unknown = the normal flow.
 
 defaults:
   lookback_days: 14          # daily periods checked: the last 14 days
@@ -136,6 +148,13 @@ series:
       - {method: run_now, report_type: cc, ages: [1], hours: ["12:00", "24:00"], guard: amazon, verify_after_mins: 25, note: "run-now after noon pulls D-1"}
       - {method: command, requires_fix: true, ages: all, guard: amazon, verify_after_mins: 60, command: 'open -g -a "Google Chrome" "https://audrey-ops-platform.vercel.app/#sr-ext-repull=cc&from={from}&to={to}"'}
     fix_hook: "Showrunner extension URL trigger #sr-ext-repull=cc&from=..&to=.. through runConnectReport (as amz-tracking-offsite)"
+    upstream_ready:          # Amazon posts Affiliate+ earnings late some days (12/17: empty cc file, earnings 0 on 12/19)
+      source: audrey
+      query: "amazon_connect_summary_daily?select=earnings&user_id=eq.{audrey_user}&program=eq.AFFILIATE_CAMPAIGN&store_type=eq.offsite&date=eq.{period}"
+      predicate: 'any(.[]; (.earnings // 0 | tonumber) > 0)'   # > 0 on every posted day 11-09..12-16 (phase0-upstream-probe.txt)
+      grace_days: 3
+      label: "Amazon Creator Connections (Affiliate+) earnings"
+      provider: Amazon
 
   - name: amz-sponsored-products
     title: Amazon Sponsored Products Connect report (spc morning/evening)
@@ -157,6 +176,13 @@ series:
       - {method: self_heal, ages: [3, 4, 5, 6, 7, 8], verify_after_mins: 180, note: "extension self-heal covers spc (missing/route.ts:13-18)"}
       - {method: command, requires_fix: true, ages: all, guard: amazon, verify_after_mins: 60, command: 'open -g -a "Google Chrome" "https://audrey-ops-platform.vercel.app/#sr-ext-repull=spc&from={from}&to={to}"'}
     fix_hook: "Showrunner extension URL trigger #sr-ext-repull=spc&from=..&to=.. (as amz-tracking-offsite)"
+    upstream_ready:
+      source: audrey
+      query: "amazon_connect_summary_daily?select=earnings&user_id=eq.{audrey_user}&program=eq.SPONSORED_PRODUCTS&store_type=eq.offsite&date=eq.{period}"
+      predicate: 'any(.[]; (.earnings // 0 | tonumber) > 0)'   # > 0 on every posted day 11-09..12-17 (phase0-upstream-probe.txt)
+      grace_days: 3
+      label: "Amazon Sponsored Products earnings"
+      provider: Amazon
 
   - name: amz-connect-summary
     title: Amazon Connect summary (connect_summary morning/evening, rolling 35 days)
