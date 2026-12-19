@@ -131,7 +131,7 @@ jobs:
 
   - name: spc
     title: SPC opt-ins
-    enabled: true
+    enabled: false   # retired 12/19 (Jim): Amazon removed SPC opt-in requirement; ext 1.10.1 skips accept-all
     owner_repo: ~/Projects/audrey-ops-platform
     kind: daily
     window: {start: "09:00", end: "19:00"}
