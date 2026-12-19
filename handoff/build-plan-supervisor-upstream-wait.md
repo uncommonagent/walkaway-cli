@@ -1,10 +1,10 @@
 # Walkaway Build Plan: supervisor-upstream-wait
 
 ## Feature name
-supervisor-upstream-wait
+`supervisor-upstream-wait`
 
 ## Branch name
-feature/supervisor-upstream-wait
+`feature/supervisor-upstream-wait`
 
 ## Goal
 Jim (12/19): "i really only want real issues escalated." The data supervisor escalated amz-creator-connections 2026-12-17
