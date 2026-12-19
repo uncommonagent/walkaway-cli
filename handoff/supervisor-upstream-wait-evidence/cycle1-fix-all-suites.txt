@@ -1,0 +1,14 @@
+# Cycle-1 fix gates (2026-12-19 13:10 EST)
+shellcheck -S warning:
+0
+== data-gaps: Results: 38 passed, 0 failed
+== data-operator: Results: 25 passed, 0 failed
+== data-repull: Results: 92 passed, 0 failed
+== data-upstream: Results: 58 passed, 0 failed
+== job-operator: Results: 37 passed, 0 failed
+== operator: Results: 68 passed, 0 failed
+== supervisor-states: Results: 18 passed, 0 failed
+== jobs-states: Results: 22 passed, 16 failed
+jobs-states FAIL list identical to baseline
+== died-done-regression: Results: 12 passed, 0 failed
+== parse-plan: Results: 7 passed, 0 failed

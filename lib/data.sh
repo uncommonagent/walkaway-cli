@@ -428,6 +428,14 @@ data_floors() {
 #              deadline has not passed: no re-pull, no try, no operator, re-checked every tick           silent
 #              -> OPEN (failed_tries 0) once the source has it; -> CLOSED (silent) if the rows land;
 #              -> ESCALATED once (high, source_escalated, no operator) if still unpublished at the deadline
+#              The four "still unpublished at the deadline" (overdue) cases by gap state:
+#                AWAITING_SOURCE / OPEN / REPULLING -> that one source escalation (OPEN/REPULLING: a gap opened
+#                  through an upstream error or no source row; skipped while its live data operator decides; a
+#                  pending verify is dropped, never a failed try)
+#                ESCALATED (operator-escalated) -> unchanged: Jim already has one question, no second high line
+#                FIXING -> unchanged: a fix build is in flight
+#              A source-escalated gap reopens (OPEN, failed_tries 0) when the source publishes or no source row is
+#              found (unknown); an upstream query ERROR keeps it ESCALATED; operator-escalated gaps never reopen here.
 # A period is complete when its count reaches the floor; complete periods are cached (ok_periods) and re-counted
 # only on the first tick of each local day (full scan), so a normal tick costs one GET per open gap or new period.
 
@@ -561,11 +569,15 @@ data_detect() {
             if [[ "$ust" == waiting ]]; then awaiting+=("$p"); else src_esc+=("$p"); fi ;;
           waiting:AWAITING_SOURCE) ;;
           overdue:AWAITING_SOURCE) src_esc+=("$p") ;;
+          overdue:OPEN|overdue:REPULLING)
+            # Opened earlier through an upstream error / no source row, still unpublished at the deadline: our pulls
+            # cannot help -> the source escalation (one high line, no operator), unless its data operator is deciding.
+            if [[ "$(jq -r '.need_operator // false' <<< "$g")" == true ]] && _data_operator_alive "$name"; then :; else src_esc+=("$p"); fi ;;
           waiting:OPEN|waiting:REPULLING|waiting:ESCALATED)
             # A gap opened/escalated before its source was known to be late (incl. gaps from before this check
             # existed): back to a silent wait, unless its data operator is still deciding.
             if [[ "$(jq -r '.need_operator // false' <<< "$g")" == true ]] && _data_operator_alive "$name"; then :; else awaiting+=("$p"); fi ;;
-          published:AWAITING_SOURCE|unknown:AWAITING_SOURCE|published:ESCALATED)
+          published:AWAITING_SOURCE|unknown:AWAITING_SOURCE|published:ESCALATED|unknown:ESCALATED)
             # The source has it now (or no source row can be found at all): the normal flow from a clean slate. An
             # upstream query ERROR keeps the wait (counted in error_ticks; a run of them escalates).
             if [[ "$gst" == ESCALATED && "$(jq -r '.source_escalated // false' <<< "$g")" != true ]]; then :
@@ -607,14 +619,18 @@ data_detect() {
   fi
   # Still not published at the grace deadline: ONE high line in plain words, no operator (nothing of ours to fix).
   if (( ${#src_esc[@]} > 0 )); then
-    local md=() lbl prov lag days
+    local md=() lbl prov lag days had_op_e
     for p in "${src_esc[@]}"; do md+=("$((10#${p:5:2}))/$((10#${p:8:2}))"); done
+    had_op_e=$(jq -r --argjson ps "$(printf '%s\n' "${src_esc[@]}" | jq -R . | jq -sc .)" '[.gaps | to_entries[] | select(.key as $k | $ps | index($k)) | select(.value.need_operator == true)] | length' "$(_dstate_file "$name")")
     lbl=$(jq -r '.upstream_ready.label // "the source data"' <<< "$s"); prov=$(jq -r '.upstream_ready.provider // "the source"' <<< "$s")
     lag=$(jq -r '.lag_days // 0' <<< "$s"); days=$(_age_of "$s" "${src_esc[0]}")
     for p in "${src_esc[@]}"; do
-      dstate_update "$name" '.gaps[$p] |= ((. + {need_operator: false, source_escalated: true, reason: $r}) | del(.waiting_on))' \
+      dstate_update "$name" '.gaps[$p] |= ((. + {need_operator: false, source_escalated: true, reason: $r}) | del(.waiting_on, .verify_at))' \
         --arg p "$p" --arg r "source not published by $(jq -r --arg p "$p" '.periods[] | select(.period == $p) | .upstream.deadline' <<< "$res")"
     done
+    # ESCALATED gaps are outside data_act (verify: REPULLING only; plan/operator: OPEN only), so a pending verify
+    # never burns a try and nothing hands off. A void operator hand-off of these dates is dropped (as for the wait).
+    (( had_op_e > 0 )) && dstate_update "$name" 'del(.operator_gaps)'
     data_gap_transition "$name" ESCALATED "$lbl still not posted for $(IFS=,; echo "${md[*]}" | sed 's/,/, /g'), $days days later (normal lag $lag). Our pulls are working. Ask $prov, or keep waiting?" "${src_esc[@]}"
   fi
 

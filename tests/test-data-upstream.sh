@@ -174,6 +174,74 @@ upstream $CC 2026-12-17 '[{"earnings":0}]'; ev $CC
 at "2026-12-19 19:00"; fill $CC 2026-12-17 2026-12-17 30; ev $CC
 check "CLOSED, rows 0 -> 30, zero ntfy" '[[ "$(gst $CC 2026-12-17 state)" == CLOSED && "$(gst $CC 2026-12-17 rows_after)" == 30 && "$(ntfy_all)" == 0 ]]'
 
+echo "U-g cc 12-17 opens through an upstream error and stays OPEN; at the deadline the check returns earnings 0 -> one source escalation, no operator"
+fresh; at "2026-12-19 11:30"
+fill $CC 2026-12-01 2026-12-22 7; fill $CC 2026-12-17 2026-12-17 0
+upstream $CC 2026-12-17 '{"__error":"HTTP 503 upstream down"}'
+echo '[{"status":"RUNNING"}]' > "$S/guard.json"     # CC batch in flight: the re-pull defers (no try), the gap stays OPEN
+ev $CC; at "2026-12-19 11:45"; ev $CC
+check "setup: gap OPEN through the upstream error, no try, error_ticks 2" '[[ "$(gst $CC 2026-12-17 state)" == OPEN && "$(trig_n $CC)" == 0 && "$(sget $CC .error_ticks)" == 2 && "$(ntfy_n $CC OPEN)" == 1 ]]'
+echo '[]' > "$S/guard.json"
+at "2026-12-22 11:00"; upstream $CC 2026-12-17 '[{"earnings":0}]'; ev $CC
+check "deadline: ESCALATED, source_escalated, need_operator false" '[[ "$(gst $CC 2026-12-17 state)" == ESCALATED && "$(gst $CC 2026-12-17 source_escalated)" == true && "$(gst $CC 2026-12-17 need_operator)" == false ]]'
+check "exactly one high still-not-posted line" '[[ "$(ntfy_n $CC ESCALATED)" == 1 ]] && grep -q "	high	data $CC: ESCALATED - $LABEL still not posted for 12/17, 5 days later (normal lag 2). Our pulls are working." "$S/logs/ntfy.log"'
+check "no operator call, no run-now" '[[ "$(op_n)" == 0 && "$(trig_n $CC)" == 0 ]]'
+at "2026-12-22 11:02"; ev $CC; at "2026-12-22 13:00"; ev $CC; at "2026-12-23 11:00"; ev $CC
+check "next 3 ticks: no run-now, no repeat line, no operator" '[[ "$(ntfy_n $CC ESCALATED)" == 1 && "$(trig_n $CC)" == 0 && "$(op_n)" == 0 && "$(gst $CC 2026-12-17 state)" == ESCALATED ]]'
+
+echo "U-g1 same, the OPEN gap already handed to a data operator that exited -> the source escalation, hand-off voided"
+fresh; at "2026-12-19 11:30"
+fill $CC 2026-12-01 2026-12-22 7; fill $CC 2026-12-17 2026-12-17 0
+upstream $CC 2026-12-17 '{"__error":"HTTP 503 upstream down"}'
+echo '[{"status":"RUNNING"}]' > "$S/guard.json"; ev $CC; echo '[]' > "$S/guard.json"
+true & DEADPID=$!; wait "$DEADPID"
+dstate_tmp=$(mktemp); jq --argjson pid "$DEADPID" '.gaps["2026-12-17"] += {need_operator: true, reason: "no re-pull path for age 3"} | .operator_pid = $pid | .operator_gaps = "[\"2026-12-17\"]"' "$S/data/state/$CC.json" > "$dstate_tmp" && mv "$dstate_tmp" "$S/data/state/$CC.json"
+at "2026-12-22 11:00"; upstream $CC 2026-12-17 '[{"earnings":0}]'; ev $CC
+check "ESCALATED once (source), need_operator false, operator_gaps dropped, no operator call" '[[ "$(gst $CC 2026-12-17 state)" == ESCALATED && "$(gst $CC 2026-12-17 source_escalated)" == true && "$(gst $CC 2026-12-17 need_operator)" == false && -z "$(sget $CC .operator_gaps)" && "$(ntfy_n $CC ESCALATED)" == 1 && "$(op_n)" == 0 ]]'
+check "no \"Data operator exited without a decision\" line" '! grep -q "Data operator exited" "$S/logs/ntfy.log"'
+
+echo "U-g2 same as U-g, but the gap is REPULLING with a pending verify at the deadline -> same single escalation, no try burned"
+fresh; at "2026-12-19 11:30"
+fill $CC 2026-12-01 2026-12-22 7; fill $CC 2026-12-17 2026-12-17 0
+upstream $CC 2026-12-17 '{"__error":"HTTP 503 upstream down"}'
+ev $CC
+check "setup: run-now fired, REPULLING, verify pending, failed_tries 0" '[[ "$(gst $CC 2026-12-17 state)" == REPULLING && "$(trig_n $CC)" == 1 && -n "$(gst $CC 2026-12-17 verify_at)" && "$(gst $CC 2026-12-17 failed_tries)" == 0 ]]'
+at "2026-12-22 11:00"; upstream $CC 2026-12-17 '[{"earnings":0}]'; ev $CC
+check "deadline: ESCALATED, source_escalated, need_operator false" '[[ "$(gst $CC 2026-12-17 state)" == ESCALATED && "$(gst $CC 2026-12-17 source_escalated)" == true && "$(gst $CC 2026-12-17 need_operator)" == false ]]'
+check "the pending verify did not burn a try (failed_tries 0) and is dropped" '[[ "$(gst $CC 2026-12-17 failed_tries)" == 0 && -z "$(gst $CC 2026-12-17 verify_at)" ]]'
+check "exactly one high still-not-posted line, no hand-off, no operator, no new trigger" '[[ "$(ntfy_n $CC ESCALATED)" == 1 && "$(op_n)" == 0 && "$(trig_n $CC)" == 1 ]] && ! grep -q "data operator" "$S/sup.log" && grep -q "	high	data $CC: ESCALATED - $LABEL still not posted" "$S/logs/ntfy.log"'
+at "2026-12-22 11:02"; ev $CC; at "2026-12-22 13:00"; ev $CC; at "2026-12-23 11:00"; ev $CC
+check "next 3 ticks: no repeat, no run-now, failed_tries still 0" '[[ "$(ntfy_n $CC ESCALATED)" == 1 && "$(trig_n $CC)" == 1 && "$(op_n)" == 0 && "$(gst $CC 2026-12-17 failed_tries)" == 0 ]]'
+
+echo "U-h a source-escalated 12-17 gap (U-c setup), then the upstream query returns [] (no source row) -> reopens from a clean slate"
+fresh; at "2026-12-19 11:30"
+fill $CC 2026-12-01 2026-12-22 7; fill $CC 2026-12-17 2026-12-17 0
+upstream $CC 2026-12-17 '[{"earnings":0}]'
+ev $CC; at "2026-12-22 11:00"; ev $CC
+check "setup: source-escalated ESCALATED" '[[ "$(gst $CC 2026-12-17 state)" == ESCALATED && "$(gst $CC 2026-12-17 source_escalated)" == true ]]'
+at "2026-12-22 11:30"; upstream $CC 2026-12-17 '[]'; ev $CC
+check "reopened: not ESCALATED, failed_tries 0, source_escalated cleared, one OPEN line" '[[ "$(gst $CC 2026-12-17 state)" != ESCALATED && "$(gst $CC 2026-12-17 failed_tries)" == 0 && -z "$(gst $CC 2026-12-17 source_escalated)" && "$(ntfy_n $CC OPEN)" == 1 ]]'
+echo "U-h2 the same reopen while a run-now covers the age (grace_days 0 copy of series.yaml: deadline 12-19 11:00, age 2) -> run-now fires exactly once"
+G0=$(mktemp); sed 's/grace_days: 3/grace_days: 0/' "$REAL_YAML" > "$G0"
+fresh "$G0"; at "2026-12-19 11:15"
+fill $CC 2026-12-01 2026-12-22 7; fill $CC 2026-12-17 2026-12-17 0
+upstream $CC 2026-12-17 '[{"earnings":0}]'; ev $CC
+check "setup: source-escalated at the 12-19 11:00 deadline, no trigger" '[[ "$(gst $CC 2026-12-17 state)" == ESCALATED && "$(gst $CC 2026-12-17 source_escalated)" == true && "$(trig_n $CC)" == 0 ]]'
+at "2026-12-19 11:30"; upstream $CC 2026-12-17 '[]'; ev $CC
+check "OPEN -> run-now cc fired exactly once for 12-17, failed_tries 0" '[[ "$(trig_n $CC)" == 1 && "$(gst $CC 2026-12-17 failed_tries)" == 0 && "$(gst $CC 2026-12-17 state)" == REPULLING ]] && grep -q "^$CC run_now cc 2026-12-17 2026-12-17$" "$S/triggers.log"'
+at "2026-12-19 11:32"; ev $CC
+check "no second run-now on the next tick" '[[ "$(trig_n $CC)" == 1 ]]'
+echo "U-h3 guard: an operator-escalated (not source_escalated) ESCALATED gap with an [] upstream result stays ESCALATED"
+fresh; at "2026-12-22 11:30"
+fill $CC 2026-12-01 2026-12-22 7; fill $CC 2026-12-17 2026-12-17 0
+upstream $CC 2026-12-17 '[]'
+mkdir -p "$S/data/state"
+jq -n '{series: "amz-creator-connections", gaps: {"2026-12-17": {state: "ESCALATED", status: "missing", opened_at: 1797696006, rows_before: 0, rows_now: 0,
+    failed_tries: 2, tries_today: 0, tries_day: "2026-12-21", need_operator: false, reason: "Data operator exited without a decision"}},
+  ok_periods: [], error_ticks: 0}' > "$S/data/state/$CC.json"
+ev $CC
+check "stays ESCALATED, failed_tries 2, no ntfy, no trigger" '[[ "$(gst $CC 2026-12-17 state)" == ESCALATED && "$(gst $CC 2026-12-17 failed_tries)" == 2 && "$(ntfy_all)" == 0 && "$(trig_n $CC)" == 0 ]]'
+
 echo "U-e series without upstream_ready: byte-identical state transitions to main for the existing gap fixtures"
 GITD="${UPW_GIT:-$ROOT}"
 MAINREF=$(git -C "$GITD" rev-parse --verify -q main || git -C "$GITD" rev-parse --verify -q origin/main)
