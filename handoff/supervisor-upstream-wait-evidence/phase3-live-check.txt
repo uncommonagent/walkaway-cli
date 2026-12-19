@@ -1,0 +1,21 @@
+# Phase 3 live dry check - read-only data.sh check (live Supabase GETs, no state, no triggers, no ntfy) - 2026-12-19 12:56:05 EST
+
+## bash lib/data.sh check amz-creator-connections
+{"series":"amz-creator-connections","as_of":"2026-12-19 12:56 EST","floor":3,"last_complete":"2026-12-16","gaps":[{"period":"2026-12-17","count":0,"status":"missing","upstream":"waiting"}],"errors":[],"upstream_errors":[]}
+  2026-12-19 not_ready rows=null
+  2026-12-18 not_ready rows=null
+  2026-12-17 missing rows=0  upstream=waiting value=[{"earnings":0}] deadline=2026-12-22 11:00
+  2026-12-16 ok rows=29
+  2026-12-15 ok rows=47
+  2026-12-14 ok rows=40
+  2026-12-13 ok rows=40
+
+## bash lib/data.sh check amz-sponsored-products
+{"series":"amz-sponsored-products","as_of":"2026-12-19 12:56 EST","floor":38,"last_complete":"2026-12-17","gaps":[],"errors":[],"upstream_errors":[]}
+  2026-12-19 not_ready rows=null
+  2026-12-18 not_ready rows=null
+  2026-12-17 ok rows=98
+  2026-12-16 ok rows=109
+  2026-12-15 ok rows=111
+  2026-12-14 ok rows=115
+  2026-12-13 ok rows=136
