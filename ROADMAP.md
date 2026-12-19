@@ -2,6 +2,23 @@
 
 ## Follow-ups
 
+### supervisor-upstream-wait (2026-12-19, Phase 0 noise audit + Phase 3; logged, not built: out of scope)
+
+- **pulse-weekly-stats mid-rewrite noise.** Audit #34/#35: a weekly gap opened while the Pulse weekly cron was still
+  rewriting the week, and the rows landed by themselves 2.5 h later. It is the same pattern as 12/17 cc, but there is
+  no verified "source published" signal: the cron writes the table we count. So the series did not get upstream_ready
+  (plan Decision 3). Candidates: move its ready_by past the cron's rewrite window, or add a quiet wait before the
+  operator for weekly gaps that have no re-pull path.
+- **Host network outage = 11 high pings for one cause.** Audit #16-#21 and #24-#28 (12-15 04:37-09:54): every check on
+  the Mini failed with curl-failed at once, and each series or job escalated separately. Fix: when every source fails
+  in the same tick, send ONE "the Mini cannot reach Supabase" line. About half of these are jobs.yaml checks, which
+  this build could not touch.
+- **spc job daily re-ask.** Audit #8/#9/#14/#15: a jobs.yaml escalation that nobody answered was asked again every
+  day. Out of scope (jobs monitoring). The spc job is disabled on main (d55776d).
+- **Stale data last_action after count errors clear.** Phase 3 found amz-sponsored-products with error_ticks 0 but
+  last_action still "count error (9): 2026-12-13: HTTP curl-failed". last_action is not refreshed when a run of
+  count errors clears on a series with no gaps. Cosmetic: it only affects the status column.
+
 ### supervisor-v3-data (2026-11-15, logged by the build, not built: out of scope or owner-repo work)
 
 - **supervisor-v3-data: answering a data ESCALATED.** A data escalation has no plan to write a directive into, so

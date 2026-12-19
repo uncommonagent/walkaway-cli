@@ -204,6 +204,74 @@ _count() {
   _rest_count "$cfg" "$(jq -r .source <<< "$s")" "$(_count_path "$s" "$a" "$4")"
 }
 
+# ── upstream readiness (series field upstream_ready) ─────────────────────────
+#
+# A gap whose SOURCE has not published the period yet is not ours to chase: it waits silently (AWAITING_SOURCE)
+# until the source has the data or the grace deadline passes. The check is one read-only GET per gap period.
+# Test seam: WALKAWAY_DATA_UPSTREAM_FIXTURES=<dir> (rows of series <s> for period P come from <dir>/<s>.json
+# {"P": [rows]} or {"P": {"__error": "..."}}; a missing period = [] = no source row). With WALKAWAY_DATA_FIXTURES set
+# and no upstream fixtures, the check never goes live: every period has no source row (the normal flow).
+
+# _upstream_deadline <series-json> <anchor> -> epoch: anchor + lag_days + grace_days at ready_by
+_upstream_deadline() {
+  local lag g rb
+  lag=$(jq -r '.lag_days // 0' <<< "$1"); g=$(jq -r '.upstream_ready.grace_days // 3' <<< "$1"); rb=$(jq -r '.ready_by // "00:00"' <<< "$1")
+  _at "$(_day_shift "$2" "+$(( lag + g ))")" "$rb"
+}
+
+# _upstream <config> <series-json> <anchor> <ctx> -> JSON {status, value, error?, note?, deadline, query}
+#   published  the predicate holds: the source has the period (normal gap flow)
+#   waiting    not published, before the grace deadline (AWAITING_SOURCE: silent)
+#   overdue    not published at/after the grace deadline (one ESCALATED line)
+#   unknown    the query or predicate failed (error: counted in error_ticks) or returned no row at all (note): the
+#              check never suppresses a gap it could not judge
+_upstream() {
+  local cfg="$1" s="$2" a="$3" ctx="$4" u q rows rc=0 dl name fx st val err="" note=""
+  u=$(jq -c '.upstream_ready' <<< "$s"); name=$(jq -r .name <<< "$s")
+  dl=$(_upstream_deadline "$s" "$a")
+  q=$(_subst "$(jq -r '.query' <<< "$u")" "$(jq -c --arg p "$a" '. + {period: $p}' <<< "$ctx")")
+  if [[ -n "${WALKAWAY_DATA_UPSTREAM_FIXTURES:-}" ]]; then
+    fx="${WALKAWAY_DATA_UPSTREAM_FIXTURES}/${name}.json"
+    rows=$( [[ -f "$fx" ]] && jq -c --arg a "$a" '.[$a] // []' "$fx" || echo '[]')
+  elif [[ -n "${WALKAWAY_DATA_FIXTURES:-}" ]]; then
+    rows='[]'   # fixture counts never pair with a live upstream GET: no row = unknown = the normal flow
+  else
+    rows=$(_rest_get "$cfg" "$(jq -r '.source' <<< "$u")" data-upstream "$name" "$q")
+  fi
+  val=$(jq -c . <<< "$rows" 2>/dev/null | cut -c1-200)
+  if ! jq -e 'type == "array"' <<< "$rows" > /dev/null 2>&1; then
+    st=unknown; err="upstream query failed: $(jq -r '.__error // "not JSON"' <<< "$rows" 2>/dev/null | cut -c1-120)"
+  elif jq -e 'length == 0' <<< "$rows" > /dev/null; then
+    st=unknown; note="no source row for the period"
+  else
+    jq -e "$(jq -r '.predicate' <<< "$u")" <<< "$rows" > /dev/null 2>&1 || rc=$?
+    case "$rc" in
+      0) st=published ;;
+      1) if (( $(_data_now) >= dl )); then st=overdue; else st=waiting; fi ;;
+      *) st=unknown; err="upstream predicate failed (jq rc $rc)" ;;
+    esac
+  fi
+  jq -cn --arg st "$st" --arg v "${val:-}" --arg e "$err" --arg n "$note" --arg dl "$(TZ=$JOBS_TZ date -r "$dl" '+%Y-%m-%d %H:%M')" --arg q "$q" \
+    '{status: $st, value: $v, deadline: $dl, query: $q} + (if $e != "" then {error: $e} else {} end) + (if $n != "" then {note: $n} else {} end)'
+}
+
+# _waiting_on <series-json> <anchor> -> "waiting on <label> since <due date>" (the day the period was due)
+_waiting_on() {
+  printf 'waiting on %s since %s' "$(jq -r '.upstream_ready.label // "the source"' <<< "$1")" "$(TZ=$JOBS_TZ date -r "$(_ready_at "$1" "$2")" +%F)"
+}
+
+# _upstream_verdict <series-json> <anchor> <upstream-json> -> what a tick does with the gap (dump / dry check)
+_upstream_verdict() {
+  local st dl
+  st=$(jq -r .status <<< "$3"); dl=$(jq -r .deadline <<< "$3")
+  case "$st" in
+    waiting)   echo "AWAITING_SOURCE: $(_waiting_on "$1" "$2"), escalates $dl if still not posted" ;;
+    overdue)   echo "ESCALATED: source still not posted at the grace deadline $dl" ;;
+    published) echo "OPEN: the source has it, normal re-pull flow" ;;
+    *)         echo "OPEN: upstream unknown ($(jq -r '.error // .note' <<< "$3")), normal flow" ;;
+  esac
+}
+
 # ── check ────────────────────────────────────────────────────────────────────
 
 # data_check <config> <series> [selection-json] -> JSON
@@ -213,6 +281,8 @@ _count() {
 #    gaps: [{period, count, status}], last_complete, errors}
 # status: not_ready (period's ready_by not reached: not counted) | ok (>= floor) | short (0 < count < floor) |
 #         missing (0) | error (the count failed) | skipped (not in only-anchors: known complete, not re-counted)
+# A series with upstream_ready adds, for every short/missing period, .upstream (see _upstream) to the period and
+# the gap ({..., upstream: <status>}), and upstream_errors: [{period, error}] (the upstream GET/predicate failed).
 data_check() {
   local cfg="$1" name="$2" only="${3:-}" s ctx now tmp age a ra key rows=() i=0
   s=$(data_get "$cfg" "$name")
@@ -227,8 +297,9 @@ data_check() {
     i=$((i + 1))
   done < <(_periods "$s"; [[ -n "$only" ]] && _extra_periods "$s" "$(jq -c '.extra // []' <<< "$only")")
   wait
-  local floor out='[]' c st q
+  local floor out='[]' c st q up hasup
   floor=$(jq -r '.floor // 1' <<< "$s"); i=0
+  hasup=$(jq -r 'if .upstream_ready then 1 else 0 end' <<< "$s")
   for row in "${rows[@]}"; do
     IFS=$'\t' read -r age a ra key <<< "$row"
     q=$(_count_path "$s" "$a" "$ctx")
@@ -241,18 +312,23 @@ data_check() {
       elif (( c > 0 )); then st=short
       else st=missing; fi
     fi
+    up=null
+    [[ "$hasup" == 1 && ( "$st" == short || "$st" == missing ) ]] && up=$(_upstream "$cfg" "$s" "$a" "$ctx")
     out=$(jq -c --arg a "$a" --arg k "$key" --argjson age "$age" --arg ra "$(_utc "$ra")" --argjson ready "$( (( ra <= now )) && echo true || echo false )" \
-            --argjson c "$c" --arg st "$st" --arg q "$q" \
-            '. + [{period: $a, key: $k, age: $age, ready_at: $ra, ready: $ready, count: $c, status: $st, query: $q}]' <<< "$out")
+            --argjson c "$c" --arg st "$st" --arg q "$q" --argjson up "$up" \
+            '. + [{period: $a, key: $k, age: $age, ready_at: $ra, ready: $ready, count: $c, status: $st, query: $q}
+                  + (if $up then {upstream: $up} else {} end)]' <<< "$out")
     i=$((i + 1))
   done
   rm -rf "$tmp"
   jq -cn --arg n "$name" --arg asof "$(TZ=$JOBS_TZ date -r "$now" '+%Y-%m-%d %H:%M %Z')" --arg at "$(_utc "$now")" \
-    --argjson f "$floor" --argjson p "$out" '
+    --argjson f "$floor" --argjson p "$out" --argjson hasup "$hasup" '
     {series: $n, as_of: $asof, checked_at: $at, floor: $f, periods: $p,
-     gaps: [$p[] | select(.status == "short" or .status == "missing") | {period, count, status}],
+     gaps: [$p[] | select(.status == "short" or .status == "missing") | {period, count, status}
+            + (if .upstream then {upstream: .upstream.status} else {} end)],
      errors: [$p[] | select(.status == "error") | {period, error: .count}],
-     last_complete: ([$p[] | select(.status == "ok") | .period] | max)}'
+     last_complete: ([$p[] | select(.status == "ok") | .period] | max)}
+    + (if $hasup == 1 then {upstream_errors: [$p[] | select(.upstream.error) | {period, error: .upstream.error}]} else {} end)'
 }
 
 # ── dump (AC1) ───────────────────────────────────────────────────────────────
@@ -292,6 +368,17 @@ data_dump() {
     printf 'query (newest period): %s\n' "$(jq -r '[.periods[] | select(.ready)][0].query // .periods[0].query' <<< "$res")"
     jq -r '.periods[] | "  \(.period) key=\(.key) age=\(.age) \(.status)\(if .count != null then " rows=\(.count)" else "" end)"' <<< "$res"
     jq -r 'if (.gaps | length) > 0 then "gaps: " + ([.gaps[] | "\(.period) (\(.status) \(.count))"] | join(", ")) else empty end' <<< "$res"
+    if jq -e '.upstream_ready' <<< "$s" > /dev/null; then
+      local up p
+      printf 'upstream_ready: %s  predicate: %s  grace_days: %s\n' "$(jq -r .upstream_ready.label <<< "$s")" \
+        "$(jq -r .upstream_ready.predicate <<< "$s")" "$(jq -r '.upstream_ready.grace_days // 3' <<< "$s")"
+      while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        up=$(jq -c --arg p "$p" '.periods[] | select(.period == $p) | .upstream' <<< "$res")
+        printf '  %s upstream %s -> %s; upstream rows %s (query %s)\n' "$p" "$(jq -r .status <<< "$up")" \
+          "$(_upstream_verdict "$s" "$p" "$up")" "$(jq -r .value <<< "$up")" "$(jq -r .query <<< "$up")"
+      done < <(jq -r '.gaps[].period' <<< "$res")
+    fi
   done < <(data_names "$cfg")
 }
 
@@ -337,6 +424,18 @@ data_floors() {
 #   CLOSED     rows at/above the floor (verified by a count)                                              ntfy (grouped)
 #   FIXING     no re-pull path / re-pull failed twice: the data operator queued a fix build               ntfy
 #   ESCALATED  one question for Jim (lost dates, protected cause, unclear)                                ntfy high
+#   AWAITING_SOURCE  (series with upstream_ready) the source has not published the period yet and the grace
+#              deadline has not passed: no re-pull, no try, no operator, re-checked every tick           silent
+#              -> OPEN (failed_tries 0) once the source has it; -> CLOSED (silent) if the rows land;
+#              -> ESCALATED once (high, source_escalated, no operator) if still unpublished at the deadline
+#              The four "still unpublished at the deadline" (overdue) cases by gap state:
+#                AWAITING_SOURCE / OPEN / REPULLING -> that one source escalation (OPEN/REPULLING: a gap opened
+#                  through an upstream error or no source row; skipped while its live data operator decides; a
+#                  pending verify is dropped, never a failed try)
+#                ESCALATED (operator-escalated) -> unchanged: Jim already has one question, no second high line
+#                FIXING -> unchanged: a fix build is in flight
+#              A source-escalated gap reopens (OPEN, failed_tries 0) when the source publishes or no source row is
+#              found (unknown); an upstream query ERROR keeps it ESCALATED; operator-escalated gaps never reopen here.
 # A period is complete when its count reaches the floor; complete periods are cached (ok_periods) and re-counted
 # only on the first tick of each local day (full scan), so a normal tick costs one GET per open gap or new period.
 
@@ -388,6 +487,7 @@ data_gap_transition() {
     reduce $ps[] as $p (.; .gaps[$p] = ((.gaps[$p] // {}) + {state: $st, since: ($now|tonumber)}))
     | .last_action = $a' --arg st "$new" --arg a "$action" --arg now "$now" --argjson ps "$(printf '%s\n' "$@" | jq -R . | jq -sc .)"
   _dlog "$s: $(_dates_label "$@") -> $new - $action"
+  [[ "${_DGT_QUIET:-}" == 1 ]] && return 0   # a gap Jim never saw (AWAITING_SOURCE) closes without a line
   case "$new" in
     OPEN|CLOSED|FIXING) _dnotify "data $s: $new - $action" ;;
     ESCALATED)          _dnotify "data $s: ESCALATED - $action" high ;;
@@ -412,7 +512,7 @@ data_detect() {
   [[ -n "$res" ]] || return 1
   dstate_update "$name" '.checked_at = ($n|tonumber)' --arg n "$(_data_now)"
 
-  # Count errors: never judged; a long run of them escalates once.
+  # Count errors: never judged; a long run of them escalates once. A failed upstream_ready check counts the same.
   if jq -e '(.errors | length) > 0' <<< "$res" > /dev/null; then
     local n
     n=$(( $(dstate_get "$name" .error_ticks || echo 0) + 1 ))
@@ -422,12 +522,23 @@ data_detect() {
       dstate_update "$name" '.error_escalated = true'
       _dnotify "data $name: ESCALATED - the $name row count has failed $n ticks in a row ($(jq -r '.errors[0].error' <<< "$res" | cut -c1-100)). Look at the check or the source?" high
     fi
+  elif jq -e '(.upstream_errors // []) | length > 0' <<< "$res" > /dev/null; then
+    local n
+    n=$(( $(dstate_get "$name" .error_ticks || echo 0) + 1 ))
+    dstate_update "$name" '.error_ticks = ($n|tonumber) | .last_action = $a' --arg n "$n" \
+      --arg a "upstream check error ($n): $(jq -r '.upstream_errors[0] | "\(.period): \(.error)"' <<< "$res" | cut -c1-120)"
+    if (( n == WALKAWAY_DATA_ERROR_TICKS )); then
+      dstate_update "$name" '.error_escalated = true'
+      _dnotify "data $name: ESCALATED - the $name upstream check ($(jq -r '.upstream_ready.label' <<< "$s")) has failed $n ticks in a row ($(jq -r '.upstream_errors[0].error' <<< "$res" | cut -c1-100)). Look at the check or the source?" high
+    fi
   else
     dstate_update "$name" '.error_ticks = 0 | del(.error_escalated)'
   fi
 
   # Periods counted this pass.
   local counted opened=() closed=() p c gst word=""
+  local -a awaiting=() src_esc=() closed_quiet=()
+  local up ust g
   counted=$(jq -c '[.periods[] | select(.status == "ok" or .status == "short" or .status == "missing")]' <<< "$res")
   while IFS=$'\t' read -r p c; do
     [[ -n "$p" ]] || continue
@@ -438,13 +549,54 @@ data_detect() {
       if [[ -n "$gst" && "$gst" != "CLOSED" ]]; then
         dstate_update "$name" '.gaps[$p] += {rows_after: ($c|tonumber), closed_at: ($n|tonumber), closed_via: (.gaps[$p].last_try.label // "rows landed (no re-pull by the supervisor)")}' \
           --arg p "$p" --arg c "$c" --arg n "$(_data_now)"
-        closed+=("$p")
+        # Quiet only for a wait Jim never saw; a gap migrated into the wait after an alert (announced) gets its CLOSED.
+        if [[ "$gst" == AWAITING_SOURCE && "$(jq -r --arg p "$p" '.gaps[$p].announced // false' <<< "$st")" != true ]]; then closed_quiet+=("$p"); else closed+=("$p"); fi
       fi
     else
       dstate_update "$name" '.ok_periods = ((.ok_periods // []) - [$p])
           | if .gaps[$p] then .gaps[$p].rows_now = ($c|tonumber) | .gaps[$p].status = $w | .gaps[$p].counted_at = ($n|tonumber) else . end' \
         --arg p "$p" --arg c "$c" --arg w "$( (( c > 0 )) && echo short || echo missing)" --arg n "$(_data_now)"
-      if [[ -z "$gst" || "$gst" == "CLOSED" ]]; then
+      # upstream_ready: route the period by whether its source has published it (no upstream = today's flow).
+      up=$(jq -c --arg p "$p" '.periods[] | select(.period == $p) | .upstream // empty' <<< "$res"); ust=""
+      [[ -n "$up" ]] && ust=$(jq -r '.status' <<< "$up")
+      if [[ -n "$ust" ]]; then
+        g=$(jq -c --arg p "$p" '.gaps[$p] // {}' <<< "$st")
+        [[ -n "$gst" && "$gst" != "CLOSED" ]] && dstate_update "$name" '.gaps[$p].upstream = $u' --arg p "$p" --argjson u "$up"
+        case "$ust:$gst" in
+          waiting:|waiting:CLOSED|overdue:|overdue:CLOSED)
+            dstate_update "$name" '.gaps[$p] = {state: "NEW", status: $w, opened_at: ($n|tonumber), rows_before: ($c|tonumber), rows_now: ($c|tonumber),
+                counted_at: ($n|tonumber), failed_tries: 0, tries_today: 0, tries_day: $d, upstream: $u}' \
+              --arg p "$p" --arg c "$c" --arg w "$( (( c > 0 )) && echo short || echo missing)" --arg n "$(_data_now)" --arg d "$today" --argjson u "$up"
+            if [[ "$ust" == waiting ]]; then awaiting+=("$p"); else src_esc+=("$p"); fi ;;
+          waiting:AWAITING_SOURCE) ;;
+          overdue:AWAITING_SOURCE) src_esc+=("$p") ;;
+          overdue:OPEN|overdue:REPULLING)
+            # Opened earlier through an upstream error / no source row, still unpublished at the deadline: our pulls
+            # cannot help -> the source escalation (one high line, no operator), unless its data operator is deciding.
+            if [[ "$(jq -r '.need_operator // false' <<< "$g")" == true ]] && _data_operator_alive "$name"; then :; else src_esc+=("$p"); fi ;;
+          waiting:OPEN|waiting:REPULLING|waiting:ESCALATED)
+            # A gap opened/escalated before its source was known to be late (incl. gaps from before this check
+            # existed): back to a silent wait, unless its data operator is still deciding.
+            if [[ "$(jq -r '.need_operator // false' <<< "$g")" == true ]] && _data_operator_alive "$name"; then :
+            else awaiting+=("$p"); dstate_update "$name" '.gaps[$p].announced = true' --arg p "$p"; fi ;;
+          published:AWAITING_SOURCE|unknown:AWAITING_SOURCE|published:ESCALATED|unknown:ESCALATED)
+            # The source has it now (or no source row can be found at all): the normal flow from a clean slate. An
+            # upstream query ERROR keeps the wait (counted in error_ticks; a run of them escalates).
+            if [[ "$gst" == ESCALATED && "$(jq -r '.source_escalated // false' <<< "$g")" != true ]]; then :
+            elif [[ "$ust" == unknown && "$(jq -r '.error // ""' <<< "$up")" != "" ]]; then :
+            else
+              dstate_update "$name" '.gaps[$p] |= ((. + {state: "NEW", opened_at: ($n|tonumber), rows_before: ($c|tonumber), failed_tries: 0, tries_today: 0,
+                  tries_day: $d, need_operator: false}) | del(.reason, .verify_at, .last_try, .source_escalated, .waiting_on))' \
+                --arg p "$p" --arg c "$c" --arg n "$(_data_now)" --arg d "$today"
+              opened+=("$p")
+            fi ;;
+          published:|published:CLOSED|unknown:|unknown:CLOSED)
+            dstate_update "$name" '.gaps[$p] = {state: "NEW", status: $w, opened_at: ($n|tonumber), rows_before: ($c|tonumber), rows_now: ($c|tonumber),
+                counted_at: ($n|tonumber), failed_tries: 0, tries_today: 0, tries_day: $d}' \
+              --arg p "$p" --arg c "$c" --arg w "$( (( c > 0 )) && echo short || echo missing)" --arg n "$(_data_now)" --arg d "$today"
+            opened+=("$p") ;;
+        esac
+      elif [[ -z "$gst" || "$gst" == "CLOSED" ]]; then
         dstate_update "$name" '.gaps[$p] = {state: "NEW", status: $w, opened_at: ($n|tonumber), rows_before: ($c|tonumber), rows_now: ($c|tonumber),
             counted_at: ($n|tonumber), failed_tries: 0, tries_today: 0, tries_day: $d}' \
           --arg p "$p" --arg c "$c" --arg w "$( (( c > 0 )) && echo short || echo missing)" --arg n "$(_data_now)" --arg d "$today"
@@ -452,6 +604,37 @@ data_detect() {
       fi
     fi
   done < <(jq -r '.[] | [.period, .count] | @tsv' <<< "$counted" | sort)
+
+  # Source not published yet, inside the grace window: silent wait (no ntfy, no re-pull, no try, no operator).
+  if (( ${#awaiting[@]} > 0 )); then
+    local pj had_op wo
+    pj=$(printf '%s\n' "${awaiting[@]}" | jq -R . | jq -sc .)
+    had_op=$(jq -r --argjson ps "$pj" '[.gaps | to_entries[] | select(.key as $k | $ps | index($k)) | select(.value.need_operator == true)] | length' "$(_dstate_file "$name")")
+    for p in "${awaiting[@]}"; do
+      dstate_update "$name" '.gaps[$p] |= ((. + {need_operator: false, waiting_on: $wo}) | del(.reason, .verify_at, .source_escalated))' \
+        --arg p "$p" --arg wo "$(_waiting_on "$s" "$p")"
+    done
+    # An operator hand-off of these dates is void: a later hand-off of the same dates is a new one, not a loop.
+    (( had_op > 0 )) && dstate_update "$name" 'del(.operator_gaps)'
+    wo=$(_waiting_on "$s" "${awaiting[0]}")
+    data_gap_transition "$name" AWAITING_SOURCE "$(_dates_label "${awaiting[@]}") ${wo} (upstream $(jq -r --arg p "${awaiting[0]}" '.periods[] | select(.period == $p) | .upstream | "\(.value); escalates \(.deadline) if still not posted"' <<< "$res"))" "${awaiting[@]}"
+  fi
+  # Still not published at the grace deadline: ONE high line in plain words, no operator (nothing of ours to fix).
+  if (( ${#src_esc[@]} > 0 )); then
+    local md=() lbl prov lag days had_op_e
+    for p in "${src_esc[@]}"; do md+=("$((10#${p:5:2}))/$((10#${p:8:2}))"); done
+    had_op_e=$(jq -r --argjson ps "$(printf '%s\n' "${src_esc[@]}" | jq -R . | jq -sc .)" '[.gaps | to_entries[] | select(.key as $k | $ps | index($k)) | select(.value.need_operator == true)] | length' "$(_dstate_file "$name")")
+    lbl=$(jq -r '.upstream_ready.label // "the source data"' <<< "$s"); prov=$(jq -r '.upstream_ready.provider // "the source"' <<< "$s")
+    lag=$(jq -r '.lag_days // 0' <<< "$s"); days=$(_age_of "$s" "${src_esc[0]}")
+    for p in "${src_esc[@]}"; do
+      dstate_update "$name" '.gaps[$p] |= ((. + {need_operator: false, source_escalated: true, reason: $r}) | del(.waiting_on, .verify_at))' \
+        --arg p "$p" --arg r "source not published by $(jq -r --arg p "$p" '.periods[] | select(.period == $p) | .upstream.deadline' <<< "$res")"
+    done
+    # ESCALATED gaps are outside data_act (verify: REPULLING only; plan/operator: OPEN only), so a pending verify
+    # never burns a try and nothing hands off. A void operator hand-off of these dates is dropped (as for the wait).
+    (( had_op_e > 0 )) && dstate_update "$name" 'del(.operator_gaps)'
+    data_gap_transition "$name" ESCALATED "$lbl still not posted for $(IFS=,; echo "${md[*]}" | sed 's/,/, /g'), $days days later (normal lag $lag). Our pulls are working. Ask $prov, or keep waiting?" "${src_esc[@]}"
+  fi
 
   if (( ${#opened[@]} > 0 )); then
     local cs
@@ -466,6 +649,9 @@ data_detect() {
     parts=$(jq -r --argjson ps "$(printf '%s\n' "${closed[@]}" | jq -R . | jq -sc .)" '
       [.gaps | to_entries[] | select(.key as $k | $ps | index($k)) | "\(.key) rows \(.value.rows_before) -> \(.value.rows_after)"] | join(", ")' "$(_dstate_file "$name")")
     data_gap_transition "$name" CLOSED "$parts (floor $floor; via $(dstate_get "$name" ".gaps[\"${closed[0]}\"].closed_via"))" "${closed[@]}"
+  fi
+  if (( ${#closed_quiet[@]} > 0 )); then
+    _DGT_QUIET=1 data_gap_transition "$name" CLOSED "$(_dates_label "${closed_quiet[@]}") rows landed while waiting on the source (floor $floor; never alerted)" "${closed_quiet[@]}"
   fi
 
   # Bookkeeping: last complete period, full-scan stamp, prune caches outside the lookback.
@@ -833,7 +1019,7 @@ data_heartbeat_lines() {
   cfg=$(data_config) || return 0
   while IFS= read -r name; do
     [[ -f "$(_dstate_file "$name")" ]] || continue
-    jq -r '[.gaps | to_entries[] | select(.value.state != "CLOSED")] as $g
+    jq -r '[.gaps | to_entries[] | select(.value.state != "CLOSED" and .value.state != "AWAITING_SOURCE")] as $g
       | if ($g | length) == 0 then empty else
           "data \(.series): \($g | length) open gap(s) " + ([$g[] | "\(.key) \(.value.state)"] | join(", ")) + " - \(.last_action // "-")"
         end' "$(_dstate_file "$name")"
@@ -852,7 +1038,9 @@ data_status() {
       f=$(_dstate_file "$name")
       if [[ -f "$f" ]]; then
         jq -r '[.series, (.last_complete // "-"),
-                ([.gaps | to_entries[] | select(.value.state != "CLOSED") | "\(.key[5:]) \(.value.state)"] | if length == 0 then "-" else join(", ") end),
+                ([.gaps | to_entries[] | select(.value.state != "CLOSED")
+                  | "\(.key[5:]) \(.value.state)" + (if .value.state == "AWAITING_SOURCE" then " (\(.value.waiting_on // "waiting on the source"))" else "" end)]
+                 | if length == 0 then "-" else join(", ") end),
                 ((.last_action // "-") | .[0:100])] | @tsv' "$f"
       else
         printf '%s\t-\t-\tnot checked yet\n' "$name"

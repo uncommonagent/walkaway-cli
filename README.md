@@ -130,6 +130,7 @@ While data watching is on, every supervisor tick moves each gap (series, period)
 | CLOSED | a count confirmed rows at/above the floor (rows before -> after, and via what) | one line |
 | FIXING | no re-pull path covers the gap, or the re-pull failed twice: the data operator queued/launched a template-v2 fix build | one line |
 | ESCALATED | one question for Jim: the dates are lost (the source cannot re-pull), a post-fix re-pull failed, or the cause is protected or unclear | one line, priority high |
+| AWAITING_SOURCE | series with `upstream_ready` only: the source has not published the period yet (e.g. Amazon has not posted Affiliate+ earnings). No re-pull, no try, no operator; re-checked every tick. The source publishes -> OPEN with tries at 0; rows land -> CLOSED silently; still unpublished at anchor + lag_days + grace_days -> ESCALATED once ("... still not posted ... Our pulls are working.") with no operator. `walkaway status` shows "waiting on <label> since <date>" | - |
 
 Re-pull paths are the series' own. Writing the run-now flag or calling a cron route is the same thing the app's own pull does.
 - `run_now`: the Showrunner run-now flag `extension_report_state.run_now_requested_at`, for one allow-listed report type.

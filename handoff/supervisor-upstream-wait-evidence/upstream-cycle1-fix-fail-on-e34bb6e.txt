@@ -1,0 +1,79 @@
+# tests/test-data-upstream.sh (cycle-1 fix version) run against lib/data.sh at e34bb6e (2026-12-19 13:02 EST)
+U-a cc 12/17 missing, upstream earnings 0, inside grace -> AWAITING_SOURCE, zero triggers, zero ntfy
+  ok   12-17 state AWAITING_SOURCE
+  ok   zero triggers (no run-now cc)
+  ok   zero ntfy lines
+  ok   no try counted, no operator flag
+  ok   no operator spawn
+  ok   the gap records the real upstream rows + the grace deadline
+  ok   transition logged (no ntfy)
+  ok   later ticks inside grace: still silent, still no trigger
+  ok   walkaway status: waiting on <label> since <date>
+  ok   heartbeat has no line for an AWAITING_SOURCE gap
+U-a2 amz-sponsored-products: same wait on SPONSORED_PRODUCTS earnings
+  ok   spc 12-17 AWAITING_SOURCE, no trigger, no ntfy
+U-b upstream flips true -> next tick OPEN -> run-now cc fires once, failed_tries starts at 0
+  ok   run-now cc fired exactly once, for 12-17
+  ok   it fired on the flip tick (11:40), not before
+  ok   gap REPULLING with failed_tries 0, tries_today 1
+  ok   one OPEN ntfy (the gap is now a real gap), nothing else
+  ok   waiting_on cleared
+  ok   no second trigger inside the verify window
+U-c upstream still false at the grace deadline -> exactly one ESCALATED (high), plain wording, no operator
+  ok   10:59 on 12-22 (1 min before the deadline): still AWAITING_SOURCE, silent
+  ok   11:00 deadline: ESCALATED, source_escalated, no operator flag
+  ok   exactly one ESCALATED ntfy, priority high
+  ok   source-not-published wording
+  ok   no operator spawn, no trigger
+  ok   later ticks do not repeat it
+  ok   Amazon posts after the escalation -> OPEN, run-now from tries 0
+U-d upstream query errors -> behaves as today (gap opens, re-pull path unchanged), error_ticks increments
+  ok   gap opened and run-now cc fired once (today's path)
+  ok   one OPEN ntfy as today
+  ok   error_ticks = 1
+  ok   error_ticks = 2 on the next erroring tick
+U-d2 an AWAITING_SOURCE gap whose upstream check errors keeps waiting; the error counts; recovery resets
+  ok   still AWAITING_SOURCE, error_ticks 1, no trigger, no ntfy
+  ok   recovered check resets error_ticks
+U-d3 the upstream query returns no row at all (signal missing) -> normal flow, never a silent wait
+  ok   no source row -> gap opened, run-now fired
+U-f migration: a pre-existing ESCALATED need_operator gap with upstream false -> AWAITING_SOURCE silently
+  ok   12-17 ESCALATED -> AWAITING_SOURCE
+  ok   need_operator cleared, reason dropped, operator_gaps dropped
+  ok   silent: no ntfy, no trigger, no operator
+  ok   the transition is logged
+  ok   status shows the wait
+  ok   Amazon posts -> OPEN from a clean slate: run-now fires, failed_tries 0 (not 2)
+U-f2 rows land while AWAITING_SOURCE -> CLOSED with no ntfy (Jim never saw the gap)
+  ok   CLOSED, rows 0 -> 30, zero ntfy
+U-g cc 12-17 opens through an upstream error and stays OPEN; at the deadline the check returns earnings 0 -> one source escalation, no operator
+  ok   setup: gap OPEN through the upstream error, no try, error_ticks 2
+  FAIL deadline: ESCALATED, source_escalated, need_operator false
+  FAIL exactly one high still-not-posted line
+  FAIL no operator call, no run-now
+  FAIL next 3 ticks: no run-now, no repeat line, no operator
+U-g1 same, the OPEN gap already handed to a data operator that exited -> the source escalation, hand-off voided
+  FAIL ESCALATED once (source), need_operator false, operator_gaps dropped, no operator call
+  FAIL no "Data operator exited without a decision" line
+U-g2 same as U-g, but the gap is REPULLING with a pending verify at the deadline -> same single escalation, no try burned
+  ok   setup: run-now fired, REPULLING, verify pending, failed_tries 0
+  FAIL deadline: ESCALATED, source_escalated, need_operator false
+  FAIL the pending verify did not burn a try (failed_tries 0) and is dropped
+  FAIL exactly one high still-not-posted line, no hand-off, no operator, no new trigger
+  FAIL next 3 ticks: no repeat, no run-now, failed_tries still 0
+U-h a source-escalated 12-17 gap (U-c setup), then the upstream query returns [] (no source row) -> reopens from a clean slate
+  ok   setup: source-escalated ESCALATED
+  FAIL reopened: not ESCALATED, failed_tries 0, source_escalated cleared, one OPEN line
+U-h2 the same reopen while a run-now covers the age (grace_days 0 copy of series.yaml: deadline 12-19 11:00, age 2) -> run-now fires exactly once
+  ok   setup: source-escalated at the 12-19 11:00 deadline, no trigger
+  FAIL OPEN -> run-now cc fired exactly once for 12-17, failed_tries 0
+  FAIL no second run-now on the next tick
+U-h3 guard: an operator-escalated (not source_escalated) ESCALATED gap with an [] upstream result stays ESCALATED
+  ok   stays ESCALATED, failed_tries 2, no ntfy, no trigger
+U-e series without upstream_ready: byte-identical state transitions to main for the existing gap fixtures
+  ok   main and this tree produce the same transitions (17 ticks compared)
+  (main.out: /var/folders/73/yty_rbs11677nkpzqv6rnlb00000gn/T/tmp.XVhrGk55pn/main.out)
+  ok   the comparison is not vacuous (gaps opened, triggers fired, a CLOSED landed, an operator hand-off)
+
+Results: 45 passed, 13 failed
+exit=1
