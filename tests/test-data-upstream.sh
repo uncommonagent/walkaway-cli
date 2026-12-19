@@ -174,6 +174,19 @@ upstream $CC 2026-12-17 '[{"earnings":0}]'; ev $CC
 at "2026-12-19 19:00"; fill $CC 2026-12-17 2026-12-17 30; ev $CC
 check "CLOSED, rows 0 -> 30, zero ntfy" '[[ "$(gst $CC 2026-12-17 state)" == CLOSED && "$(gst $CC 2026-12-17 rows_after)" == 30 && "$(ntfy_all)" == 0 ]]'
 
+echo "U-f3 a gap migrated into the wait after an alert (U-f's live ESCALATED shape), rows land -> ONE CLOSED line (Codex cycle 2 P2)"
+fresh; at "2026-12-19 11:45"
+fill $CC 2026-12-01 2026-12-22 7; fill $CC 2026-12-17 2026-12-17 0
+upstream $CC 2026-12-17 '[{"earnings":0}]'
+mkdir -p "$S/data/state"
+jq -n '{series: "amz-creator-connections", gaps: {"2026-12-17": {state: "ESCALATED", status: "missing", opened_at: 1797696006, rows_before: 0, rows_now: 0,
+    failed_tries: 2, tries_today: 2, tries_day: "2026-12-19", need_operator: true, reason: "re-pull failed twice (run-now cc)"}},
+  ok_periods: [], error_ticks: 0}' > "$S/data/state/$CC.json"
+ev $CC
+check "setup: migrated to AWAITING_SOURCE silently, marked announced" '[[ "$(gst $CC 2026-12-17 state)" == AWAITING_SOURCE && "$(gst $CC 2026-12-17 announced)" == true && "$(ntfy_all)" == 0 ]]'
+at "2026-12-19 19:00"; fill $CC 2026-12-17 2026-12-17 30; ev $CC
+check "rows land -> CLOSED with exactly one CLOSED ntfy (Jim saw the escalation, he hears it resolved)" '[[ "$(gst $CC 2026-12-17 state)" == CLOSED && "$(ntfy_n $CC CLOSED)" == 1 && "$(ntfy_all)" == 1 ]]'
+
 echo "U-g cc 12-17 opens through an upstream error and stays OPEN; at the deadline the check returns earnings 0 -> one source escalation, no operator"
 fresh; at "2026-12-19 11:30"
 fill $CC 2026-12-01 2026-12-22 7; fill $CC 2026-12-17 2026-12-17 0

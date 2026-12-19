@@ -549,7 +549,8 @@ data_detect() {
       if [[ -n "$gst" && "$gst" != "CLOSED" ]]; then
         dstate_update "$name" '.gaps[$p] += {rows_after: ($c|tonumber), closed_at: ($n|tonumber), closed_via: (.gaps[$p].last_try.label // "rows landed (no re-pull by the supervisor)")}' \
           --arg p "$p" --arg c "$c" --arg n "$(_data_now)"
-        if [[ "$gst" == AWAITING_SOURCE ]]; then closed_quiet+=("$p"); else closed+=("$p"); fi
+        # Quiet only for a wait Jim never saw; a gap migrated into the wait after an alert (announced) gets its CLOSED.
+        if [[ "$gst" == AWAITING_SOURCE && "$(jq -r --arg p "$p" '.gaps[$p].announced // false' <<< "$st")" != true ]]; then closed_quiet+=("$p"); else closed+=("$p"); fi
       fi
     else
       dstate_update "$name" '.ok_periods = ((.ok_periods // []) - [$p])
@@ -576,7 +577,8 @@ data_detect() {
           waiting:OPEN|waiting:REPULLING|waiting:ESCALATED)
             # A gap opened/escalated before its source was known to be late (incl. gaps from before this check
             # existed): back to a silent wait, unless its data operator is still deciding.
-            if [[ "$(jq -r '.need_operator // false' <<< "$g")" == true ]] && _data_operator_alive "$name"; then :; else awaiting+=("$p"); fi ;;
+            if [[ "$(jq -r '.need_operator // false' <<< "$g")" == true ]] && _data_operator_alive "$name"; then :
+            else awaiting+=("$p"); dstate_update "$name" '.gaps[$p].announced = true' --arg p "$p"; fi ;;
           published:AWAITING_SOURCE|unknown:AWAITING_SOURCE|published:ESCALATED|unknown:ESCALATED)
             # The source has it now (or no source row can be found at all): the normal flow from a clean slate. An
             # upstream query ERROR keeps the wait (counted in error_ticks; a run of them escalates).
