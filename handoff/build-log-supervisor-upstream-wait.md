@@ -1,0 +1,1 @@
+- Phase 0 audit + probe (read-only): 47 lines classified (real 10 / source-not-published 4 / self-resolved 6 / duplicate 27); connect_summary earnings>0 separates posted vs not (38 known-good days, both programs); stop rule not hit; baseline shellcheck 0, all suites green except pre-existing jobs-states 16 (jobs.yaml disables)
